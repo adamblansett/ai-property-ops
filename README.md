@@ -1,71 +1,18 @@
 # AI Property Operations Coordinator
 
-> Open-source, self-hosted AI property operations platform for maintenance request triage, vendor dispatch and SLA tracking, lease renewal and notice automation, and unit inspection compliance.
+> Open-source, self-hosted AI property operations coordinator for maintenance triage, vendor quote comparison, lease renewals, HITL resident notice workflows, and move-in/move-out inspections.
 
-**Roadmap Stage:** Phase 3 — Engineering, Security, Customer & Operational Specialists · **Status:** Initialized Starter Scaffold
+**Roadmap Stage:** Phase 3 — Engineering, Security, Customer & Operational Specialists · **Status:** MVP Workbench Released (`v1.0.0`)
 
-## Planned Core Capabilities
+## Core Capabilities
 
-- **Maintenance Triage & Routing:** Tenant ticket classification by urgency, trade specialty, and warranty or capex rules.
-- **Vendor Dispatch & Work Orders:** Contractor matching, quote comparison, SLA tracking, and HITL-approved dispatch notices.
-- **Lease & Renewal Workflows:** Expiration timelines, statutory notice-window reminders, and rent-roll delinquency monitoring.
-- **Inspection & Compliance Logs:** Move-in and move-out checklists, municipal safety-certificate tracking, and auditable resident comms.
-
-## Architecture & Engineering Standards
-
-- **Backend (`backend/`):** Python 3.12+, FastAPI, Pydantic v2, typed settings with production fail-fast validation, pure ASGI security-header middleware, and versioned `/api/v1/health` probes.
-- **Frontend (`frontend/`):** React 18, TypeScript, Vite, Tailwind CSS, and Vitest + Testing Library unit tests served behind unprivileged Nginx in production.
-- **Privacy & AI Guardrails:** Offline deterministic `mock` mode for CI/dev, local-first open-weights Ollama support, and cloud PII-redaction switches enabled by default.
-- **Containers & CI (`.github/workflows/ci.yml`):** Multi-stage Dockerfiles, PostgreSQL (`pgvector`) + Redis Compose topology, Ruff + Mypy + Pytest checks, TypeScript + Vitest + Vite build, `npm audit`, and Trivy filesystem scanning.
+- **Maintenance Request Triage (`/api/v1/maintenance`):** Classifies resident repair requests into `emergency`/`urgent`/`routine` priority and routes them by trade category (`plumbing`, `hvac`, `electrical`, `general_maintenance`).
+- **Vendor Quote Comparison & Dispatch (`/api/v1/vendors`):** Compares competitive vendor bids by price, ETA, and warranty and awards work-order dispatches.
+- **Lease Renewal & HITL Notice Gate (`/api/v1/leases`):** Tracks expiring leases and enforces an explicit HTTP `409 Conflict` Human-in-the-Loop property-manager approval gate before dispatching formal legal/delinquency notices.
+- **Move-In/Move-Out Inspections (`/api/v1/inspections`):** Records turnover checklist inspections, defect counts, condition notes, and proposed security-deposit deductions.
+- **Cryptographic Audit Trail & Resident PII Scrubbing (`/api/v1/audit`):** SHA-256 hash-chained audit ledger with chain verification plus deterministic resident PII redaction (`redact_pii`) prior to cloud LLM calls.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the domain module plan.
-
-## Quickstart
-
-### Backend (Local Dev & Tests)
-
-```bash
-cd backend
-python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
-pip install -e ".[dev]"
-uvicorn app.main:app --reload --port 8000
-```
-
-Verify lint, types, and tests:
-
-```bash
-ruff check app tests
-mypy app
-pytest -v
-```
-
-### Frontend (Local Dev & Tests)
-
-```bash
-cd frontend
-npm ci
-npm run dev
-```
-
-Verify typecheck, unit tests, and production bundle:
-
-```bash
-npx tsc --noEmit
-npm run test
-npm run build
-```
-
-### Docker Compose
-
-```bash
-docker compose up --build
-```
-
-- Frontend UI: `http://localhost:3000`
-- Backend API & OpenAPI Docs: `http://localhost:8000/docs`
-
----
 
 ## License
 
