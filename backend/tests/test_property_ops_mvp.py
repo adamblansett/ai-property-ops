@@ -1,3 +1,6 @@
+import hashlib
+import hmac
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -99,3 +102,77 @@ def test_property_ops_resident_pii_redaction() -> None:
     assert "[REDACTED_EMAIL]" in res.redacted_text
     assert "[REDACTED_PHONE]" in res.redacted_text
     assert "[REDACTED_SSN]" in res.redacted_text
+
+
+async def test_property_ops_v11_intake_webhook_hmac_sla_and_capex(tmp_path: Path) -> None:
+    db_file = tmp_path / "ai_prop_webhook.db"
+    cfg = Settings(
+        app_env="test",
+        database_url=f"sqlite+aiosqlite:///{db_file.as_posix()}",
+        auto_seed_demo_data=True,
+        intake_webhook_secret="prop-webhook-secret-123",
+        capex_approval_threshold_usd=500.0,
+    )
+    app = create_app(cfg)
+    transport = ASGITransport(app=app)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=transport, base_url="http://test") as client,
+    ):
+        emergency_payload = {
+            "channel": "sms_gateway",
+            "unit_label": "Oak #102",
+            "resident_name": "Marcus Reed",
+            "issue_title": "Burst pipe under kitchen sink",
+            "description": "Active water leak flooding kitchen floor.",
+            "estimated_cost_usd": 850.0,
+            "sla_hours_elapsed": 3.5,
+        }
+        raw_emg = json.dumps(emergency_payload).encode("utf-8")
+        bad_sig = await client.post(
+            "/api/v1/maintenance/webhooks/intake",
+            content=raw_emg,
+            headers={"Content-Type": "application/json", "X-PropOps-Signature-256": "sha256=bad"},
+        )
+        assert bad_sig.status_code == 401
+
+        sig1 = "sha256=" + hmac.new(
+            b"prop-webhook-secret-123", raw_emg, hashlib.sha256
+        ).hexdigest()
+        res1 = await client.post(
+            "/api/v1/maintenance/webhooks/intake",
+            content=raw_emg,
+            headers={"Content-Type": "application/json", "X-PropOps-Signature-256": sig1},
+        )
+        assert res1.status_code == 201
+        d1 = res1.json()
+        assert d1["urgency"] == "emergency"
+        assert d1["trade_category"] == "plumbing"
+        assert d1["sla_breached"] is True
+        assert d1["escalated"] is True
+        assert d1["requires_owner_capex_approval"] is True
+
+        routine_payload = {
+            "channel": "resident_portal",
+            "unit_label": "Cedar #4B",
+            "resident_name": "Elena Vance",
+            "issue_title": "Loose closet hinge",
+            "description": "Cabinet door hinge needs tightening.",
+            "estimated_cost_usd": 75.0,
+            "sla_hours_elapsed": 4.0,
+        }
+        raw_rtn = json.dumps(routine_payload).encode("utf-8")
+        sig2 = "sha256=" + hmac.new(
+            b"prop-webhook-secret-123", raw_rtn, hashlib.sha256
+        ).hexdigest()
+        res2 = await client.post(
+            "/api/v1/maintenance/webhooks/intake",
+            content=raw_rtn,
+            headers={"Content-Type": "application/json", "X-PropOps-Signature-256": sig2},
+        )
+        assert res2.status_code == 201
+        d2 = res2.json()
+        assert d2["urgency"] == "routine"
+        assert d2["sla_breached"] is False
+        assert d2["escalated"] is False
+        assert d2["requires_owner_capex_approval"] is False

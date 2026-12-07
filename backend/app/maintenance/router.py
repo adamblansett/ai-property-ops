@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -11,6 +13,12 @@ from app.core.llm import LLMRequest, LLMRouter
 from app.maintenance.models import MaintenanceTicket
 
 router = APIRouter(prefix="/maintenance", tags=["maintenance"])
+
+_SLA_THRESHOLD_HOURS = {
+    "emergency": 2.0,
+    "urgent": 12.0,
+    "routine": 48.0,
+}
 
 
 class TicketCreateIn(BaseModel):
@@ -33,6 +41,25 @@ class TicketOut(BaseModel):
     ai_guidance: str
     status: str
     created_at: datetime
+
+
+class MaintenanceWebhookIn(BaseModel):
+    channel: str = Field(default="resident_portal", min_length=2, max_length=48)
+    unit_label: str = Field(..., min_length=2, max_length=64)
+    resident_name: str = Field(..., min_length=2, max_length=120)
+    issue_title: str = Field(..., min_length=3, max_length=160)
+    description: str = Field(..., min_length=5)
+    estimated_cost_usd: float = Field(default=150.0, ge=0)
+    sla_hours_elapsed: float = Field(default=0.0, ge=0)
+
+
+class MaintenanceWebhookOut(BaseModel):
+    ticket_id: str
+    urgency: str
+    trade_category: str
+    sla_breached: bool
+    escalated: bool
+    requires_owner_capex_approval: bool
 
 
 def _classify_ticket(text: str) -> tuple[str, str]:
@@ -130,3 +157,91 @@ async def resolve_ticket(ticket_id: str, db: AsyncSession = Depends(get_db)) -> 
     await db.commit()
     await db.refresh(ticket)
     return TicketOut.model_validate(ticket)
+
+
+def _verify_intake_signature(
+    secret: str, body: bytes, signature_header: str | None
+) -> None:
+    if not signature_header or not signature_header.startswith("sha256="):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or malformed X-PropOps-Signature-256 header.",
+        )
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature_header.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid maintenance intake webhook signature.",
+        )
+
+
+@router.post(
+    "/webhooks/intake",
+    response_model=MaintenanceWebhookOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def ingest_maintenance_webhook(
+    payload: MaintenanceWebhookIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> MaintenanceWebhookOut:
+    """Ingest signed maintenance webhook intake and flag SLA breaches or capex gates."""
+    settings = request.app.state.settings
+    secret = getattr(settings, "intake_webhook_secret", "")
+    if secret:
+        raw_body = await request.body()
+        _verify_intake_signature(
+            secret, raw_body, request.headers.get("X-PropOps-Signature-256")
+        )
+
+    combined = f"{payload.issue_title} {payload.description}"
+    urgency, trade = _classify_ticket(combined)
+    threshold = _SLA_THRESHOLD_HOURS.get(urgency, 48.0)
+    sla_breached = payload.sla_hours_elapsed >= threshold
+    capex_limit = float(getattr(settings, "capex_approval_threshold_usd", 500.0))
+    requires_capex = payload.estimated_cost_usd >= capex_limit
+    escalated = sla_breached or urgency == "emergency"
+
+    ticket = MaintenanceTicket(
+        unit_label=payload.unit_label.strip(),
+        resident_name=payload.resident_name.strip(),
+        issue_title=payload.issue_title.strip(),
+        description=payload.description.strip(),
+        urgency=urgency,
+        trade_category=trade,
+        ai_guidance=(
+            f"[{payload.channel.strip()}] SLA={threshold:.0f}h "
+            f"(elapsed={payload.sla_hours_elapsed:.1f}h), escalated={escalated}"
+        ),
+        status="escalated" if escalated else "triaged",
+    )
+    db.add(ticket)
+    await db.flush()
+
+    await record_audit_event(
+        db,
+        actor="ai-property-ops-webhook",
+        action="maintenance_webhook_ingested",
+        entity_type="maintenance_ticket",
+        entity_id=ticket.id,
+        summary=(
+            f"Ingested {ticket.unit_label} via {payload.channel.strip()}: "
+            f"{urgency}/{trade} escalated={escalated} capex={requires_capex}"
+        ),
+        metadata={
+            "urgency": urgency,
+            "trade": trade,
+            "sla_breached": sla_breached,
+            "requires_owner_capex_approval": requires_capex,
+        },
+    )
+    await db.commit()
+
+    return MaintenanceWebhookOut(
+        ticket_id=ticket.id,
+        urgency=urgency,
+        trade_category=trade,
+        sla_breached=sla_breached,
+        escalated=escalated,
+        requires_owner_capex_approval=requires_capex,
+    )
