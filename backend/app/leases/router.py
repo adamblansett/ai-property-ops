@@ -1,12 +1,13 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit_event
 from app.core.database import get_db
+from app.core.telemetry import PropertyOpsTelemetry
 from app.leases.models import LeaseRecord, TenantNotice
 
 router = APIRouter(prefix="/leases", tags=["leases"])
@@ -71,6 +72,7 @@ async def list_notices(db: AsyncSession = Depends(get_db)) -> list[TenantNoticeO
 async def approve_notice(
     notice_id: str,
     payload: ApproveNoticeIn,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> TenantNoticeOut:
     """Grant explicit Property Manager HITL sign-off for a resident notice."""
@@ -92,12 +94,17 @@ async def approve_notice(
     )
     await db.commit()
     await db.refresh(notice)
+    telemetry: PropertyOpsTelemetry | None = getattr(request.app.state, "telemetry", None)
+    if telemetry is not None:
+        telemetry.record_hitl_notice_action(action="approved", notice_type=notice.notice_type)
     return TenantNoticeOut.model_validate(notice)
 
 
 @router.post("/notices/{notice_id}/send", response_model=TenantNoticeOut)
 async def send_notice(
-    notice_id: str, db: AsyncSession = Depends(get_db)
+    notice_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
 ) -> TenantNoticeOut:
     """Send an approved notice; blocks with HTTP 409 if HITL manager sign-off is missing."""
     notice = (
@@ -105,7 +112,12 @@ async def send_notice(
     ).scalar_one_or_none()
     if notice is None:
         raise HTTPException(status_code=404, detail="Tenant notice not found")
+    telemetry: PropertyOpsTelemetry | None = getattr(request.app.state, "telemetry", None)
     if notice.status != "approved" or not notice.approved_by:
+        if telemetry is not None:
+            telemetry.record_hitl_notice_action(
+                action="blocked_409", notice_type=notice.notice_type
+            )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
@@ -125,4 +137,6 @@ async def send_notice(
     )
     await db.commit()
     await db.refresh(notice)
+    if telemetry is not None:
+        telemetry.record_hitl_notice_action(action="sent", notice_type=notice.notice_type)
     return TenantNoticeOut.model_validate(notice)

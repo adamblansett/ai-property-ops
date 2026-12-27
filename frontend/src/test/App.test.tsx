@@ -13,7 +13,7 @@ function createMockFetch() {
         status: 'ok',
         service: 'ai-property-ops',
         app_name: 'AI Property Operations Coordinator',
-        version: '1.0.0',
+        version: '1.2.0',
         environment: 'test',
         llm_provider: 'mock',
       });

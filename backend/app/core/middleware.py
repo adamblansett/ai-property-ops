@@ -1,8 +1,70 @@
+import json
+import time
 import uuid
+from collections import defaultdict, deque
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import Settings
+
+
+class RateLimitMiddleware:
+    """Pure ASGI sliding-window rate limiter that strictly exempts /metrics and health probes."""
+
+    def __init__(self, app: ASGIApp, settings: Settings) -> None:
+        self.app = app
+        self.settings = settings
+        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+        prefix = settings.api_v1_prefix.rstrip("/")
+        self._exempt_paths = {
+            "/metrics",
+            f"{prefix}/health",
+            f"{prefix}/health/live",
+            f"{prefix}/health/ready",
+        }
+
+    def _is_exempt(self, path: str) -> bool:
+        return path in self._exempt_paths
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not self.settings.rate_limit_enabled:
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", "/"))
+        if self._is_exempt(path):
+            await self.app(scope, receive, send)
+            return
+
+        client = scope.get("client")
+        client_id = client[0] if client else "unknown"
+        now = time.monotonic()
+        window_seconds = 60.0
+        limit = max(1, int(self.settings.rate_limit_requests_per_minute))
+
+        bucket = self._buckets[client_id]
+        cutoff = now - window_seconds
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+
+        if len(bucket) >= limit:
+            retry_after = max(1, int(window_seconds - (now - bucket[0])))
+            body = json.dumps({"detail": "Rate limit exceeded. Try again shortly."}).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 429,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"retry-after", str(retry_after).encode("latin-1")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        bucket.append(now)
+        await self.app(scope, receive, send)
 
 
 class SecurityHeadersMiddleware:
